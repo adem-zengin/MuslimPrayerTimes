@@ -61,7 +61,7 @@ Container {
                     var h = api.prayerTimes.hijri_date;
                     
                     // Directly calling our translation function
-                    var ayIsmi = getHicriAy(parseInt(h.month)) || h.month;
+                    var ayIsmi = getHicriAy(parseInt(h.month, 10)) || h.month;
                     
                     return h.day + " " + ayIsmi;
                 }

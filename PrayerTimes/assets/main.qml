@@ -159,7 +159,7 @@ NavigationPane {
                         // Fetching month name from function
                         text: {
                             if (api.prayerTimes.date) {
-                                var ayNo = parseInt(api.prayerTimes.date.substring(5, 7));
+                                var ayNo = parseInt(api.prayerTimes.date.substring(5, 7), 10);
                                 return navigationPane.getMiladiAy(ayNo);
                             }
                             return "G. Month";
@@ -196,7 +196,7 @@ NavigationPane {
                         text: {
                             if (api.prayerTimes.hijri_date) {
                                 var h = api.prayerTimes.hijri_date;
-                                var ayNo = parseInt(h.month);
+                                var ayNo = parseInt(h.month, 10);
                                 // Get translation if numeric month, else print text directly
                                 return navigationPane.getHicriAy(ayNo) || h.month;
                             }

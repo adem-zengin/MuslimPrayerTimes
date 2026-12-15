@@ -48,11 +48,14 @@ private slots:
     void onPrayerTimesReply();
     void onGlobalSslErrors(QNetworkReply *reply, const QList<QSslError> &errors);
     void onPrayerTimerFired();
+    void onRetryTimerFired();
     void scheduleNextPrayerTimer();
 
 private:
     void clearNotification();
+    void clearYesterdayCalendarEvents(const QDate &bugunTarih);
     void handleCalendarForVakit(const QString &vakit, const QVariantMap &tomorrowsTimes, const QDate &bugunTarih);
+    QVariantList mergeAndSaveMonthlyData(const QVariantList &incomingList);
 
     bb::platform::Notification * m_notify;
     bb::system::InvokeManager * m_invokeManager;
@@ -65,6 +68,8 @@ private:
     bool getNotificationSetting(const QString &vakit, bool defaultValue);
     QSettings m_settings;
     QTimer *m_prayerTimer;
+    QTimer *m_retryTimer;
+    bool m_isFetching;
     QString m_currentScheduledVakit;
     QVariantMap m_tomorrowsTimesForSchedule;
 };

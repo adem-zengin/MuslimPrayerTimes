@@ -10,6 +10,7 @@
 #include <QVariantMap>
 #include <QTimer>
 #include <QTime>
+#include <QDateTime>
 #include <bb/system/InvokeManager>
 
 class WebServices : public QObject {
@@ -92,6 +93,7 @@ private slots:
     void onDistrictsReply();
     void onPrayerTimesReply();
     void updateCountdown();
+    void onAppFullscreen();
     // Gecikmeli işlemler için yeni slotlar (Lambda hatasını çözer)
     void onAsyncSaveTriggered();
     void onGlobalSslErrors(QNetworkReply *reply, const QList<QSslError> &errors);
@@ -105,16 +107,23 @@ private:
 
     QString m_serverUrl;
     QVariantMap m_prayerTimes;
+    QString m_tomorrowImsak;
     QString m_remainingTime;
     QString m_currentVakit;
     QTimer *m_timer;
+    QDateTime m_lastAutoFetchAttempt;
 
     // QSettings'i burada tutmak disk erişimini yönetmeyi kolaylaştırır
     QSettings m_settings;
 
     void checkPrayerTimes(); // Her dakika çalışacak kontrol fonksiyonu
+    void refreshPrayerTimesInternal(bool isAutoTrigger);
+    bool loadTodayFromList(const QVariantList &dataList, bool notifyService);
+    QVariantList mergeAndSaveMonthlyData(const QVariantList &incomingList);
+
     bool m_isManualSaving;
     bool m_isBusy;
+    bool m_isFetchingTimes;
 
     // Geçici veri saklama (Async işlem için)
     QVariantMap m_tmpR0, m_tmpR1, m_tmpDur;

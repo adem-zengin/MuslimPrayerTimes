@@ -39,10 +39,10 @@ Page {
                 var r1 = { "imsak": remImsak, "gunes": remGunes, "ogle": remOgle, "ikindi": remIkindi, "aksam": remAksam, "yatsi": remYatsi };
                 var dur = { "imsak": durImsak, "gunes": durGunes, "ogle": durOgle, "ikindi": durIkindi, "aksam": durAksam, "yatsi": durYatsi };
                 
-                var cId = countryDrop.selectedValue;
-                var cyId = cityDrop.selectedValue;
-                var dId = districtDrop.selectedValue;
-                var dName = districtDrop.selectedOption.text;
+                var cId = countryDrop.selectedOption ? countryDrop.selectedValue : savedCountryId;
+                var cyId = cityDrop.selectedOption ? cityDrop.selectedValue : savedCityId;
+                var dId = districtDrop.selectedOption ? districtDrop.selectedValue : savedDistrictId;
+                var dName = districtDrop.selectedOption ? districtDrop.selectedOption.text : api.selectedDistrictName;
                 
                 // TRIGGER TIMER ON MAIN PAGE
                 navigationPane.triggerBackgroundSave(r0, r1, dur, cId, cyId, dId, dName);

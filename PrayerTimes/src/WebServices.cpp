@@ -18,11 +18,43 @@
 
 #include <QtAlgorithms>
 #include <bb/pim/calendar/EventSearchParameters>
+#include <bb/pim/calendar/DetailLevel>
+#include <bb/cascades/Application>
+#include <QMap>
+#include <cstdio>
 
 using namespace bb::platform;
 using namespace bb::cascades;
 using namespace bb::data;
 using namespace bb::pim::calendar;
+
+static QString extractDistrictIdFromItem(const QVariantMap &gunMap) {
+    QVariant distVar = gunMap.value("district_id");
+    if (distVar.type() == QVariant::Map) {
+        return distVar.toMap().value("_id").toString();
+    }
+    return distVar.toString();
+}
+
+static bool hasPrayerEventOnTargetDate(CalendarService &calendarService,
+                                       const QDate &targetDate,
+                                       const QString &subject,
+                                       const QDateTime &eventStart) {
+    EventSearchParameters params;
+    params.setStart(QDateTime(targetDate, QTime(0, 0, 0)));
+    params.setEnd(QDateTime(targetDate, QTime(23, 59, 59)));
+    params.setDetails(DetailLevel::Full);
+
+    QList<CalendarEvent> events = calendarService.events(params);
+    foreach (const CalendarEvent &ev, events) {
+        if (ev.body() == "PrayerAppEvent") {
+            if (ev.subject() == subject || ev.startTime() == eventStart) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 static bool compareCountriesFunc(const QVariant &v1, const QVariant &v2) {
     QVariantMap m1 = v1.toMap();
@@ -48,7 +80,12 @@ static bool compareCountriesFunc(const QVariant &v1, const QVariant &v2) {
     return nameEn1.localeAwareCompare(nameEn2) < 0;
 }
 
-WebServices::WebServices(QObject *parent) : QObject(parent), m_isManualSaving(false) {
+WebServices::WebServices(QObject *parent) :
+        QObject(parent),
+        m_isManualSaving(false),
+        m_isBusy(false),
+        m_isFetchingTimes(false),
+        m_invokeManager(0) {
     m_networkManager = new QNetworkAccessManager(this);
     m_countryModel = new ArrayDataModel(this);
     m_cityModel = new ArrayDataModel(this);
@@ -62,9 +99,12 @@ WebServices::WebServices(QObject *parent) : QObject(parent), m_isManualSaving(fa
     connect(m_timer, SIGNAL(timeout()), this, SLOT(updateCountdown()));
     m_timer->start(60000);
 
-    if (!m_invokeManager) {
-            m_invokeManager = new bb::system::InvokeManager(this);
-        }
+    m_invokeManager = new bb::system::InvokeManager(this);
+
+    if (bb::cascades::Application::instance()) {
+        connect(bb::cascades::Application::instance(), SIGNAL(fullscreen()),
+                this, SLOT(onAppFullscreen()));
+    }
 
     // --- GLOBAL SSL/TLS KONFİGÜRASYONU ---
     QSslConfiguration sslConfig = QSslConfiguration::defaultConfiguration();
@@ -226,50 +266,160 @@ void WebServices::onDistrictsReply() {
     reply->deleteLater();
 }
 
-void WebServices::fetchPrayerTimes() {
-    QSettings settings;
-    QString id = settings.value("selected_district_id").toString();
-    if (id.isEmpty()) return;
+void WebServices::onAppFullscreen() {
+    m_settings.sync();
+    if (!hasSavedLocation()) return;
 
     QString bugun = QDate::currentDate().toString("yyyy-MM-dd");
+    if (m_prayerTimes.isEmpty() || m_prayerTimes.value("date").toString() != bugun) {
+        qDebug() << "DEBUG: Uygulama on plana geldi ve tarih degismis, yenileniyor:" << bugun;
+        refreshPrayerTimesInternal(true);
+    } else {
+        updateCountdown();
+    }
+}
+
+QVariantList WebServices::mergeAndSaveMonthlyData(const QVariantList &incomingList) {
+    m_settings.sync();
+    QString selectedDistId = m_settings.value("selected_district_id").toString();
+    QDate minKeepDate = QDate::currentDate().addDays(-2);
+
+    QMap<QString, QVariantMap> mergedByDate;
+
+    QString finalPath = getMonthlyFilePath();
+    QFile existingFile(finalPath);
+    if (existingFile.exists() && existingFile.open(QIODevice::ReadOnly)) {
+        JsonDataAccess jdaRead;
+        QVariant rawExisting = jdaRead.loadFromBuffer(existingFile.readAll());
+        existingFile.close();
+
+        if (!jdaRead.hasError() && rawExisting.type() == QVariant::Map) {
+            QVariantList oldList = rawExisting.toMap().value("monthly_data").toList();
+            foreach (const QVariant &item, oldList) {
+                QVariantMap gunMap = item.toMap();
+                QString dateStr = gunMap.value("date").toString().left(10);
+                QDate d = QDate::fromString(dateStr, "yyyy-MM-dd");
+                if (!d.isValid() || d < minKeepDate) continue;
+
+                QString recDistId = extractDistrictIdFromItem(gunMap);
+                if (!selectedDistId.isEmpty() && !recDistId.isEmpty() && recDistId != selectedDistId) {
+                    continue;
+                }
+                mergedByDate.insert(dateStr, gunMap);
+            }
+        }
+    }
+
+    foreach (const QVariant &item, incomingList) {
+        QVariantMap gunMap = item.toMap();
+        QString dateStr = gunMap.value("date").toString().left(10);
+        QDate d = QDate::fromString(dateStr, "yyyy-MM-dd");
+        if (!d.isValid() || d < minKeepDate) continue;
+
+        mergedByDate.insert(dateStr, gunMap);
+    }
+
+    QVariantList mergedList;
+    foreach (const QVariantMap &val, mergedByDate.values()) {
+        mergedList.append(val);
+    }
+
+    QDir().mkpath(QDir::currentPath() + "/data");
+    QString tmpPath = finalPath + ".ui.tmp";
+    QFile tmpFile(tmpPath);
+    if (tmpFile.open(QIODevice::WriteOnly)) {
+        QVariantMap wrapper;
+        wrapper["monthly_data"] = mergedList;
+        JsonDataAccess jdaWrite;
+        jdaWrite.save(wrapper, &tmpFile);
+        tmpFile.flush();
+        tmpFile.close();
+
+        if (std::rename(tmpPath.toUtf8().constData(), finalPath.toUtf8().constData()) != 0) {
+            QFile::remove(finalPath);
+            QFile::rename(tmpPath, finalPath);
+        }
+    }
+
+    return mergedList;
+}
+
+bool WebServices::loadTodayFromList(const QVariantList &dataList, bool notifyService) {
+    QDate bugunDate = QDate::currentDate();
+    QString bugun = bugunDate.toString("yyyy-MM-dd");
+    QString yarin = bugunDate.addDays(1).toString("yyyy-MM-dd");
+
+    bool bulundu = false;
+    QString foundTomorrowImsak;
+
+    foreach (const QVariant &gun, dataList) {
+        QVariantMap gunMap = gun.toMap();
+        QString temizTarih = gunMap.value("date").toString().left(10);
+
+        if (temizTarih == bugun) {
+            m_prayerTimes = gunMap.value("times").toMap();
+            m_prayerTimes["date"] = temizTarih;
+            m_prayerTimes["hijri_date"] = gunMap.value("hijri_date");
+            bulundu = true;
+        } else if (temizTarih == yarin) {
+            foundTomorrowImsak = gunMap.value("times").toMap().value("imsak").toString();
+        }
+    }
+
+    if (bulundu) {
+        m_tomorrowImsak = foundTomorrowImsak;
+        qDebug() << "DEBUG: Veri yüklendi:" << bugun << "Yarin imsak:" << m_tomorrowImsak;
+        emit prayerTimesChanged();
+        updateCountdown();
+        if (notifyService) {
+            resetService();
+        }
+    }
+    return bulundu;
+}
+
+void WebServices::fetchPrayerTimes() {
+    refreshPrayerTimesInternal(false);
+}
+
+void WebServices::refreshPrayerTimesInternal(bool isAutoTrigger) {
+    m_settings.sync();
+    QString id = m_settings.value("selected_district_id").toString();
+    if (id.isEmpty()) return;
 
     QFile file(getMonthlyFilePath());
     if (file.exists() && file.open(QIODevice::ReadOnly)) {
         JsonDataAccess jda;
-        QVariantMap wrapper = jda.loadFromBuffer(file.readAll()).toMap();
-        QVariantList yearlyData = wrapper["monthly_data"].toList();
+        QVariant raw = jda.loadFromBuffer(file.readAll());
         file.close();
 
-        qDebug() << "DEBUG: Cevrimdisi dosya okundu. Kayit sayisi:" << yearlyData.size();
+        if (!jda.hasError() && raw.type() == QVariant::Map) {
+            QVariantList monthlyData = raw.toMap().value("monthly_data").toList();
+            qDebug() << "DEBUG: Cevrimdisi dosya okundu. Kayit sayisi:" << monthlyData.size();
 
-        foreach (const QVariant &gun, yearlyData) {
-            QVariantMap gunMap = gun.toMap();
-            // BURASI KRİTİK: Dosyadaki tarihin de sadece ilk 10 karakterine bakıyoruz
-            QString temizTarih = gunMap["date"].toString().left(10);
-
-            if (temizTarih == bugun) {
-                m_prayerTimes = gunMap["times"].toMap();
-                m_prayerTimes["date"] = temizTarih;
-                m_prayerTimes["hijri_date"] = gunMap["hijri_date"];
-
-                qDebug() << "DEBUG: Çevrimdışı veri başarıyla yüklendi:" << temizTarih;
-
-                emit prayerTimesChanged();
-                updateCountdown();
-                resetService();
-                return; // Bugün bulundu, fonksiyonu bitir
+            if (loadTodayFromList(monthlyData, !isAutoTrigger)) {
+                return; // Bugün bulundu (ör. 1 Aralık / 1 Ocak dahil), API'ye gitmeye gerek yok
             }
         }
-        qDebug() << "DEBUG: Dosyada bugünün tarihi bulunamadı, API'ye gidiliyor...";
+        qDebug() << "DEBUG: Dosyada bugünün tarihi bulunamadı, kontrollü API kontrolü yapılıyor...";
     }
 
-    // Dosya yoksa veya bugün bulunamadıysa API'ye git
+    // Otomatik gece yarısı / foreground tetiklemelerinde kısır döngü önleme (en az 15 dk bekle)
+    if (isAutoTrigger && m_lastAutoFetchAttempt.isValid()) {
+        qint64 elapsedSec = m_lastAutoFetchAttempt.secsTo(QDateTime::currentDateTime());
+        if (elapsedSec >= 0 && elapsedSec < 900) {
+            qDebug() << "DEBUG: Otomatik API istegi bekleme suresinde (sn):" << elapsedSec;
+            return;
+        }
+    }
+
+    m_lastAutoFetchAttempt = QDateTime::currentDateTime();
     fetchPrayerTimesById(id);
 }
 
 void WebServices::fetchPrayerTimesById(QString districtId) {
-    if (districtId.isEmpty()) return;
-    // URL'yi /yearly olarak güncelliyoruz
+    if (districtId.isEmpty() || m_isFetchingTimes) return;
+    m_isFetchingTimes = true;
     QUrl url(m_serverUrl + "/times/" + districtId + "/monthly");
     QNetworkRequest request(url);
     request.setRawHeader("Accept", "application/json");
@@ -278,75 +428,39 @@ void WebServices::fetchPrayerTimesById(QString districtId) {
 }
 
 void WebServices::onPrayerTimesReply() {
+    m_isFetchingTimes = false;
     QNetworkReply *reply = qobject_cast<QNetworkReply*>(sender());
+    if (!reply) return;
 
     if (reply->error() == QNetworkReply::NoError) {
         QByteArray responseData = reply->readAll();
         JsonDataAccess jda;
 
-        // 1. Gelen ham veriyi Map olarak oku
         QVariantMap root = jda.loadFromBuffer(responseData).toMap();
-
-        // DEBUG: Gelen veride 'data' var mı kontrol et
-        qDebug() << "DEBUG: Root anahtarlari:" << root.keys();
-
-        // Sunucu 'data' anahtarı içinde bir liste gönderiyor olmalı
         QVariantList dataList = root["data"].toList();
-        qDebug() << "DEBUG: Liste uzunlugu:" << dataList.size();
+        qDebug() << "DEBUG: API liste uzunlugu:" << dataList.size();
 
         if (!dataList.isEmpty()) {
-            // YILLIK VERİYİ KAYDET (Zaten çalışıyor demiştin)
-            QVariantMap wrapper;
-            wrapper["monthly_data"] = dataList;
-            QFile file(getMonthlyFilePath());
-            if (file.open(QIODevice::WriteOnly)) {
-                jda.save(wrapper, &file);
-                file.close();
-                qDebug() << "DEBUG: Yillik veri kaydedildi.";
-            }
+            QVariantList mergedList = mergeAndSaveMonthlyData(dataList);
+            qDebug() << "DEBUG: Aylik veri atomik birlestirme ile kaydedildi. Toplam:" << mergedList.size();
 
             // SADECE manuel kayıt işlemi dışındaysak takvimi planla
             if (!m_isManualSaving) {
-                scheduleBatchNotifications(dataList);
+                scheduleBatchNotifications(mergedList);
             }
 
-            m_isManualSaving = false; // Her durumda kilidi aç
+            m_isManualSaving = false;
 
-            // 2. BUGÜNÜN VERİSİNİ AYIKLA
-            QString bugun = QDate::currentDate().toString("yyyy-MM-dd");
-            bool bulundu = false;
-
-            foreach (const QVariant &gun, dataList) {
-                QVariantMap gunMap = gun.toMap();
-                // "2026-03-25T00:00:00.000Z" -> sol taraftan ilk 10 karakteri al: "2026-03-25"
-                QString tamTarih = gunMap["date"].toString();
-                QString temizTarih = tamTarih.left(10);
-
-                if (temizTarih == bugun) {
-                    m_prayerTimes = gunMap["times"].toMap();
-                    m_prayerTimes["date"] = temizTarih;
-                    m_prayerTimes["hijri_date"] = gunMap["hijri_date"];
-
-                    qDebug() << "DEBUG: Bugun ESLESTI!" << temizTarih;
-
-                    // ÖNCE veriyi set edip SONRA sinyalleri gönderiyoruz
-                    emit prayerTimesChanged();
-                    updateCountdown(); // Bu fonksiyon zaten emit remainingTimeChanged() ve currentVakitChanged() yapıyor
-                    resetService();
-
-                    bulundu = true;
-                    break;
-                }
-            }
-
-            if (!bulundu) {
-                qDebug() << "HATA: Liste icinde bugunun tarihi bulunamadi!";
+            if (!loadTodayFromList(mergedList, true)) {
+                qDebug() << "UYARI: API yanitinda bugunun tarihi henuz yok (sunucu paket gecisi bekleniyor).";
             }
 
         } else {
+            m_isManualSaving = false;
             qDebug() << "HATA: 'data' listesi bos geldi!";
         }
     } else {
+        m_isManualSaving = false;
         qDebug() << "Network Hatasi:" << reply->errorString();
     }
     reply->deleteLater();
@@ -358,6 +472,17 @@ bool WebServices::hasSavedLocation() {
 }
 
 void WebServices::updateCountdown() {
+    // Gece yarısı (00:00) gün değişimi kontrolü:
+    // Uygulama arka planda / Active Frame'de açık kaldığında yeni günün verisini (ör. 1 Aralık / 1 Ocak) otomatik yükler
+    QString bugun = QDate::currentDate().toString("yyyy-MM-dd");
+    if (!m_prayerTimes.isEmpty() && m_prayerTimes.value("date").toString() != bugun) {
+        qDebug() << "DEBUG: Gece yarisi gun degisimi algilandi (" << m_prayerTimes.value("date").toString() << "->" << bugun << ")";
+        refreshPrayerTimesInternal(true);
+        if (m_prayerTimes.value("date").toString() == bugun) {
+            return; // loadTodayFromList zaten updateCountdown() çağırdı
+        }
+    }
+
     if (m_prayerTimes.isEmpty() || !m_prayerTimes.contains("imsak")) return;
 
     QTime simdi = QTime::currentTime();
@@ -400,7 +525,8 @@ void WebServices::updateCountdown() {
     // Eğer döngü bittiyse ve bulunamadıysa vakit Yatsı'dan sonradır, hedef yarınki İmsak'tır
     if (!bulundu) {
         m_currentVakit = gorunurIsimler[5]; // Yatsı
-        hedefVakit = vakitler["imsak"];
+        QTime yarinImsak = QTime::fromString(m_tomorrowImsak, "HH:mm");
+        hedefVakit = yarinImsak.isValid() ? yarinImsak : vakitler["imsak"];
     }
 
     // 4. Saniye farkını al ve negatifse 24 saat ekle (Yatsı sonrası durumu)
@@ -435,7 +561,9 @@ void WebServices::scheduleBatchNotifications(const QVariantList &dataList)
     CalendarService calendarService;
     QDateTime suan = QDateTime::currentDateTime();
     QDate bugun = suan.date();
-    QDate birGunSonra = bugun.addDays(1);
+    QDate yarin = bugun.addDays(1);
+    QString bugunStr = bugun.toString("yyyy-MM-dd");
+    QString yarinStr = yarin.toString("yyyy-MM-dd");
 
     QList<CalendarFolder> folders = calendarService.folders();
     if (folders.isEmpty()) return;
@@ -445,87 +573,115 @@ void WebServices::scheduleBatchNotifications(const QVariantList &dataList)
         if (!f.isReadOnly()) { targetFolder = f; break; }
     }
 
-    QString lang = QLocale::system().name().left(2).toLower();
+    m_settings.sync();
 
+    QVariantMap todaysTimes;
+    QVariantMap tomorrowsTimes;
     foreach (const QVariant &gun, dataList) {
         QVariantMap gunMap = gun.toMap();
         QString dateStr = gunMap["date"].toString().left(10);
-        QDate hedefTarih = QDate::fromString(dateStr, "yyyy-MM-dd");
-
-        if (!hedefTarih.isValid() || hedefTarih < bugun || hedefTarih > birGunSonra) continue;
-
-        QVariantMap timesMap = gunMap["times"].toMap();
-        QStringList vakitler;
-        vakitler << "imsak" << "gunes" << "ogle" << "ikindi" << "aksam" << "yatsi";
-
-        foreach (const QString &vakit, vakitler) {
-            bool ayarDurumu = getNotificationSetting(vakit, false);
-            if (!ayarDurumu) continue;
-
-            QString vVakti = timesMap[vakit].toString();
-            QTime vakitSaati = QTime::fromString(vVakti, "HH:mm");
-            QDateTime eventStart(hedefTarih, vakitSaati);
-
-            if (!vakitSaati.isValid()) continue;
-            if (eventStart < suan) continue;
-
-            // Dile göre takvim etkinlik başlığı (Subject) oluşturma
-            QString subject;
-
-            if (lang == "tr") {
-                QHash<QString, QString> trVakitler;
-                trVakitler["imsak"]  = QString::fromUtf8("İmsak");
-                trVakitler["gunes"]  = QString::fromUtf8("Güneş");
-                trVakitler["ogle"]   = QString::fromUtf8("Öğle");
-                trVakitler["ikindi"] = QString::fromUtf8("İkindi");
-                trVakitler["aksam"]  = QString::fromUtf8("Akşam");
-                trVakitler["yatsi"]  = QString::fromUtf8("Yatsı");
-
-                QString vakitAdi = trVakitler.value(vakit, vakit);
-                subject = QString::fromUtf8("%1 Vakti").arg(vakitAdi);
-            }
-            else if (lang == "ar") {
-                QHash<QString, QString> arVakitler;
-                arVakitler["imsak"]  = QString::fromUtf8("الفجر");
-                arVakitler["gunes"]  = QString::fromUtf8("الشروق");
-                arVakitler["ogle"]   = QString::fromUtf8("الظهر");
-                arVakitler["ikindi"] = QString::fromUtf8("العصر");
-                arVakitler["aksam"]  = QString::fromUtf8("المغرب");
-                arVakitler["yatsi"]  = QString::fromUtf8("العشاء");
-
-                QString vakitAdi = arVakitler.value(vakit, vakit);
-                subject = QString::fromUtf8("وقت  %1").arg(vakitAdi);
-            }
-            else { // İngilizce / Varsayılan ("en")
-                QHash<QString, QString> enVakitler;
-                enVakitler["imsak"]  = QString::fromUtf8("Fajr");
-                enVakitler["gunes"]  = QString::fromUtf8("Sunrise");
-                enVakitler["ogle"]   = QString::fromUtf8("Dhuhr");
-                enVakitler["ikindi"] = QString::fromUtf8("Asr");
-                enVakitler["aksam"]  = QString::fromUtf8("Maghrib");
-                enVakitler["yatsi"]  = QString::fromUtf8("Isha");
-
-                QString vakitAdi = enVakitler.value(vakit, vakit);
-                subject = QString::fromUtf8("%1 Time").arg(vakitAdi);
-            }
-
-            bb::pim::calendar::CalendarEvent ev;
-            ev.setSubject(subject);
-            ev.setStartTime(eventStart);
-
-            int userDurationMinutes = m_settings.value("durations/" + vakit, 15).toInt();
-            ev.setEndTime(eventStart.addSecs(userDurationMinutes * 60));
-
-            ev.setBody("PrayerAppEvent");
-            ev.setAccountId(targetFolder.accountId());
-            ev.setFolderId(targetFolder.id());
-            ev.setBusyStatus(bb::pim::calendar::BusyStatus::Busy);
-
-            int userReminderMinutes = m_settings.value("reminders/" + vakit, 15).toInt();
-            ev.setReminder(userReminderMinutes);
-
-            calendarService.createEvent(ev);
+        if (dateStr == bugunStr) {
+            todaysTimes = gunMap["times"].toMap();
+        } else if (dateStr == yarinStr) {
+            tomorrowsTimes = gunMap["times"].toMap();
         }
+    }
+
+    QString lang = QLocale::system().name().left(2).toLower();
+
+    QStringList vakitler;
+    vakitler << "imsak" << "gunes" << "ogle" << "ikindi" << "aksam" << "yatsi";
+
+    // 24 Saatlik Kayan Pencere:
+    // Her vakit için yalnızca sıradaki İLK gelecek oluşumu planla:
+    // Bugünkü vakit henüz geçmediyse bugünü, geçtiyse yarını ekle.
+    foreach (const QString &vakit, vakitler) {
+        bool ayarDurumu = getNotificationSetting(vakit, false);
+        if (!ayarDurumu) continue;
+
+        QDate hedefTarih;
+        QTime vakitSaati;
+
+        if (!todaysTimes.isEmpty()) {
+            QTime todayTime = QTime::fromString(todaysTimes.value(vakit).toString(), "HH:mm");
+            if (todayTime.isValid() && QDateTime(bugun, todayTime) > suan) {
+                hedefTarih = bugun;
+                vakitSaati = todayTime;
+            }
+        }
+
+        if (!vakitSaati.isValid() && !tomorrowsTimes.isEmpty()) {
+            QTime tomorrowTime = QTime::fromString(tomorrowsTimes.value(vakit).toString(), "HH:mm");
+            if (tomorrowTime.isValid() && QDateTime(yarin, tomorrowTime) > suan) {
+                hedefTarih = yarin;
+                vakitSaati = tomorrowTime;
+            }
+        }
+
+        if (!hedefTarih.isValid() || !vakitSaati.isValid()) continue;
+
+        QDateTime eventStart(hedefTarih, vakitSaati);
+
+        // Dile göre takvim etkinlik başlığı (Subject) oluşturma
+        QString subject;
+
+        if (lang == "tr") {
+            QHash<QString, QString> trVakitler;
+            trVakitler["imsak"]  = QString::fromUtf8("İmsak");
+            trVakitler["gunes"]  = QString::fromUtf8("Güneş");
+            trVakitler["ogle"]   = QString::fromUtf8("Öğle");
+            trVakitler["ikindi"] = QString::fromUtf8("İkindi");
+            trVakitler["aksam"]  = QString::fromUtf8("Akşam");
+            trVakitler["yatsi"]  = QString::fromUtf8("Yatsı");
+
+            QString vakitAdi = trVakitler.value(vakit, vakit);
+            subject = QString::fromUtf8("%1 Vakti").arg(vakitAdi);
+        }
+        else if (lang == "ar") {
+            QHash<QString, QString> arVakitler;
+            arVakitler["imsak"]  = QString::fromUtf8("الفجر");
+            arVakitler["gunes"]  = QString::fromUtf8("الشروق");
+            arVakitler["ogle"]   = QString::fromUtf8("الظهر");
+            arVakitler["ikindi"] = QString::fromUtf8("العصر");
+            arVakitler["aksam"]  = QString::fromUtf8("المغرب");
+            arVakitler["yatsi"]  = QString::fromUtf8("العشاء");
+
+            QString vakitAdi = arVakitler.value(vakit, vakit);
+            subject = QString::fromUtf8("وقت  %1").arg(vakitAdi);
+        }
+        else { // İngilizce / Varsayılan ("en")
+            QHash<QString, QString> enVakitler;
+            enVakitler["imsak"]  = QString::fromUtf8("Fajr");
+            enVakitler["gunes"]  = QString::fromUtf8("Sunrise");
+            enVakitler["ogle"]   = QString::fromUtf8("Dhuhr");
+            enVakitler["ikindi"] = QString::fromUtf8("Asr");
+            enVakitler["aksam"]  = QString::fromUtf8("Maghrib");
+            enVakitler["yatsi"]  = QString::fromUtf8("Isha");
+
+            QString vakitAdi = enVakitler.value(vakit, vakit);
+            subject = QString::fromUtf8("%1 Time").arg(vakitAdi);
+        }
+
+        if (hasPrayerEventOnTargetDate(calendarService, hedefTarih, subject, eventStart)) {
+            continue;
+        }
+
+        bb::pim::calendar::CalendarEvent ev;
+        ev.setSubject(subject);
+        ev.setStartTime(eventStart);
+
+        int userDurationMinutes = m_settings.value("durations/" + vakit, 15).toInt();
+        ev.setEndTime(eventStart.addSecs(userDurationMinutes * 60));
+
+        ev.setBody("PrayerAppEvent");
+        ev.setAccountId(targetFolder.accountId());
+        ev.setFolderId(targetFolder.id());
+        ev.setBusyStatus(bb::pim::calendar::BusyStatus::Busy);
+
+        int userReminderMinutes = m_settings.value("reminders/" + vakit, 15).toInt();
+        ev.setReminder(userReminderMinutes);
+
+        calendarService.createEvent(ev);
     }
 }
 
@@ -533,10 +689,10 @@ void WebServices::scheduleBatchNotifications(const QVariantList &dataList)
 void WebServices::clearFutureCalendarEvents(const QString &vakitAdi) {
     bb::pim::calendar::CalendarService calendarService;
 
-    // Madem setStart ve setEnd hata vermedi, en yalın hallerini kullanıyoruz:
     bb::pim::calendar::EventSearchParameters params;
-    params.setStart(QDateTime::currentDateTime());
-    params.setEnd(QDateTime::currentDateTime().addDays(10));
+    params.setStart(QDateTime(QDate::currentDate().addDays(-3), QTime(0, 0, 0)));
+    params.setEnd(QDateTime::currentDateTime().addDays(35));
+    params.setDetails(bb::pim::calendar::DetailLevel::Full);
 
     // Etkinlikleri çek
     QList<bb::pim::calendar::CalendarEvent> events = calendarService.events(params);
@@ -545,13 +701,8 @@ void WebServices::clearFutureCalendarEvents(const QString &vakitAdi) {
 
     foreach (const bb::pim::calendar::CalendarEvent &ev, events) {
         if (ev.body() == "PrayerAppEvent") {
-            if (searchKey.isEmpty() || ev.subject().contains(searchKey)) {
-
-                // Hata veren satırı şununla değiştirin:
+            if (searchKey.isEmpty() || ev.subject().toUpper().contains(searchKey)) {
                 calendarService.deleteEvent(ev);
-
-                // EĞER yukarıdaki çalışmazsa (SDK sürümüne göre), şunu deneyin:
-                // calendarService.deleteEvent(ev.accountId(), ev.id());
             }
         }
     }
@@ -611,25 +762,54 @@ void WebServices::saveAllSettings(const QVariantMap &settingsMap,
         }
     }
 
-    // 3. Konum Bilgilerini Kaydet
-    if (m_settings.value("location/district_id").toString() != districtId) {
-        QFile::remove(getMonthlyFilePath());
+    // 3. Konum Bilgilerini Kaydet (Offline / henüz yüklenmemiş dropdown durumunda mevcut konumu ve dosyayı koru)
+    m_settings.sync();
+    QString oldDistrictId = m_settings.value("location/district_id").toString();
+    if (oldDistrictId.isEmpty()) {
+        oldDistrictId = m_settings.value("selected_district_id").toString();
     }
-    m_settings.setValue("location/country_id", countryId);
-    m_settings.setValue("location/city_id", cityId);
-    m_settings.setValue("location/district_id", districtId);
-    m_settings.setValue("selected_district_id", districtId);
-    m_settings.setValue("selected_district_name", districtName);
+
+    QString effectiveCountryId = countryId.trimmed().isEmpty()
+            ? m_settings.value("location/country_id").toString() : countryId.trimmed();
+    QString effectiveCityId = cityId.trimmed().isEmpty()
+            ? m_settings.value("location/city_id").toString() : cityId.trimmed();
+    QString effectiveDistrictId = districtId.trimmed().isEmpty()
+            ? oldDistrictId : districtId.trimmed();
+    QString effectiveDistrictName = (districtId.trimmed().isEmpty() || districtName.trimmed().isEmpty())
+            ? m_settings.value("selected_district_name").toString() : districtName.trimmed();
+
+    bool districtChanged = (!effectiveDistrictId.isEmpty() && !oldDistrictId.isEmpty() && oldDistrictId != effectiveDistrictId);
+    if (districtChanged) {
+        QFile::remove(getMonthlyFilePath());
+        m_prayerTimes.clear();
+        m_tomorrowImsak.clear();
+    }
+
+    if (!effectiveCountryId.isEmpty()) m_settings.setValue("location/country_id", effectiveCountryId);
+    if (!effectiveCityId.isEmpty()) m_settings.setValue("location/city_id", effectiveCityId);
+    if (!effectiveDistrictId.isEmpty()) {
+        m_settings.setValue("location/district_id", effectiveDistrictId);
+        m_settings.setValue("selected_district_id", effectiveDistrictId);
+    }
+    if (!effectiveDistrictName.isEmpty()) {
+        m_settings.setValue("selected_district_name", effectiveDistrictName);
+    }
 
     m_settings.sync(); // Disk yazımını zorla
     emit selectedDistrictNameChanged();
-    resetService();
+
     QFile file(getMonthlyFilePath());
     if (file.exists()) {
         loadMonthlyDataAndSchedule();
         m_isManualSaving = false;
+        refreshPrayerTimesInternal(false);
+        resetService();
+    } else if (!effectiveDistrictId.isEmpty()) {
+        clearFutureCalendarEvents("");
+        m_isManualSaving = false; // Yeni ilçe verisi indiğinde takvim etkinlikleri de planlansın
+        fetchPrayerTimesById(effectiveDistrictId);
     } else {
-        fetchPrayerTimesById(districtId);
+        m_isManualSaving = false;
     }
 }
 
